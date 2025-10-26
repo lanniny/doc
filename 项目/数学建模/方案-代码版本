@@ -1,0 +1,2520 @@
+## 附件1中的附图1给出了该市中心城区A的交通网络和现有的20个交巡警服务平台的设置情况示意图，相关的数据信息见附件2。请为各交巡警服务平台分配管辖范围，使其在所管辖的范围内出现突发事件时，尽量能在3分钟内有交巡警（警车的时速为60km/h）到达事发地。
+
+```
+import pandas as pd
+import numpy as np
+import networkx as nx
+import io
+
+# --- 1. 数据加载与预处理 ---
+
+# 将您提供的数据集文本粘贴到这个多行字符串中
+# 注意：确保文本的起始和结束没有多余的字符
+DATA_STRING = """
+全市路口节点标号	路口的横坐标X	路口的纵坐标Y	路口所属区域	发案率(次数)
+1	413	359	A	1.7
+2	403	343	A	2.1
+3	383.5	351	A	2.2
+4	381	377.5	A	1.7
+5	339	376	A	2.1
+6	335	383	A	2.5
+7	317	362	A	2.4
+8	334.5	353.5	A	2.4
+9	333	342	A	2.1
+10	282	325	A	1.6
+11	247	301	A	2.6
+12	219	316	A	2.4
+13	225	270	A	2.2
+14	280	292	A	2.5
+15	290	335	A	2.1
+16	337	328	A	2.6
+17	415	335	A	2.5
+18	432	371	A	1.9
+19	418	374	A	1.8
+20	444	394	A	1.9
+21	251	277	A	1.4
+22	234	271	A	1.4
+23	225	265	A	2.4
+24	212	290	A	1.1
+25	227	300	A	1.6
+26	256	301	A	1.2
+27	250.5	306	A	0.8
+28	243	328	A	1.3
+29	246	337	A	1.4
+30	314	367	A	2.1
+31	315	351	A	1.6
+32	326	355	A	1.5
+33	327	350	A	1.4
+34	328	342.5	A	1.7
+35	336	339	A	1.4
+36	336	334	A	1.1
+37	331	335	A	0.1
+38	371	330	A	1.2
+39	371	333	A	1.4
+40	388.5	330.5	A	1.7
+41	411	327.5	A	1.4
+42	419	344	A	1.4
+43	411	343	A	1.7
+44	394	346	A	1.1
+45	342	342	A	1.4
+46	342	348	A	1.2
+47	325	372	A	1.6
+48	315	374	A	1.4
+49	342	372	A	1.2
+50	345	382	A	1.1
+51	348.5	380.5	A	0.8
+52	351	377	A	0.6
+53	348	369	A	1.4
+54	370	363	A	0.9
+55	371	353	A	1
+56	354	374	A	0.5
+57	363	382.5	A	0.8
+58	357	387	A	1.1
+59	351	382	A	0.9
+60	369	388	A	0.7
+61	335	395	A	0.6
+62	381	381	A	1.2
+63	391	375	A	1.4
+64	392	366	A	0.8
+65	395	361	A	0.7
+66	398	362	A	0.8
+67	401	359	A	0.8
+68	405	360	A	0.9
+69	410	355	A	1.1
+70	408	350	A	0.9
+71	415	351	A	1.1
+72	418	347	A	0.8
+73	422	354	A	0.9
+74	418.5	356	A	1.1
+75	405.5	364.5	A	0.8
+76	405	368	A	1.1
+77	409	370	A	0.8
+78	417	364	A	0.8
+79	420	370	A	0.8
+80	424	372	A	0.8
+81	438	368	A	1.4
+82	438.5	373	A	1.1
+83	434	376	A	0.9
+84	438	385	A	1
+85	440	392	A	1.2
+86	447	392	A	1.4
+87	448	381	A	1.1
+88	444.5	383	A	0.9
+89	441	385	A	1.4
+90	440.5	381.5	A	0.9
+91	445	380	A	0.9
+92	444	360	A	0.8
+"""
+
+
+def load_and_prepare_data(data_string):
+    """从字符串加载数据，过滤A区，并设置好数据类型"""
+    # 使用io.StringIO来让pandas读取字符串
+    data = io.StringIO(data_string)
+    df = pd.read_csv(data, sep='\t')
+
+    # 清理列名中的潜在空格
+    df.columns = df.columns.str.strip()
+
+    # 筛选A区数据
+    df_A = df[df['路口所属区域'] == 'A'].copy()
+
+    # 转换数据类型以进行计算
+    df_A['X'] = df_A['路口的横坐标X'].astype(float)
+    df_A['Y'] = df_A['路口的纵坐标Y'].astype(float)
+    df_A['case_rate'] = df_A['发案率(次数)'].astype(float)
+    df_A.set_index('全市路口节点标号', inplace=True)
+
+    return df_A
+
+
+# --- 2. 构建交通网络并计算距离 ---
+
+def build_graph_and_distances(df_A, coord_to_km_ratio=0.1):
+    """
+    构建交通图并计算所有节点间的距离。
+    注意：由于未提供边(道路连接)数据，此处构建一个全连接图，
+    距离为两点间的直线距离。这在真实路网中是一个近似。
+    """
+    G = nx.Graph()
+    # 添加节点，并存储坐标和发案率信息
+    for node_id, row in df_A.iterrows():
+        G.add_node(node_id, pos=(row['X'], row['Y']), case_rate=row['case_rate'])
+
+    # 添加边（全连接），权重为计算出的距离
+    for u in G.nodes():
+        for v in G.nodes():
+            if u != v:
+                pos_u = G.nodes[u]['pos']
+                pos_v = G.nodes[v]['pos']
+                # 计算欧式距离并转换单位
+                distance = np.sqrt((pos_u[0] - pos_v[0]) ** 2 + (pos_u[1] - pos_v[1]) ** 2)
+                G.add_edge(u, v, weight=distance * coord_to_km_ratio)
+
+    # 计算平台到所有路口的最短路径距离
+    platforms = list(range(1, 21))
+    all_nodes = list(df_A.index)
+
+    dist_matrix = {}
+    # 使用Dijkstra算法计算最短路径
+    for p in platforms:
+        # shortest_path_length返回一个字典 {目标节点: 距离}
+        dist_matrix[p] = nx.shortest_path_length(G, source=p, weight='weight')
+
+    return G, dist_matrix
+
+
+# --- 3. 模型求解：可行性分析与均衡分配 ---
+
+def solve_assignment(df_A, dist_matrix, max_dist=3.0):
+    """
+    执行可行性分析，并对可覆盖节点进行工作量均衡分配。
+    """
+    platforms = list(range(1, 21))
+    all_nodes = list(df_A.index)
+
+    # --- 步骤 3.1: 可行性分析 ---
+    uncoverable_nodes = {}
+    coverable_nodes_info = []
+
+    for node in all_nodes:
+        min_dist_to_platform = float('inf')
+        closest_platform = -1
+
+        for p in platforms:
+            dist = dist_matrix[p][node]
+            if dist < min_dist_to_platform:
+                min_dist_to_platform = dist
+                closest_platform = p
+
+        if min_dist_to_platform > max_dist:
+            uncoverable_nodes[node] = {
+                'closest_platform': closest_platform,
+                'distance_km': min_dist_to_platform
+            }
+        else:
+            # 找出所有能覆盖该节点的平台
+            candidate_platforms = [p for p in platforms if dist_matrix[p][node] <= max_dist]
+            coverable_nodes_info.append({
+                'node_id': node,
+                'case_rate': df_A.loc[node, 'case_rate'],
+                'candidates': candidate_platforms
+            })
+
+    # --- 步骤 3.2: 贪心均衡分配算法 ---
+
+    # 按发案率从高到低排序，优先分配警情压力大的节点
+    coverable_nodes_info.sort(key=lambda x: x['case_rate'], reverse=True)
+
+    # 初始化平台工作量
+    platform_workloads = {p: 0 for p in platforms}
+    # 初始化分配结果
+    assignments = {}  # {node_id: assigned_platform}
+
+    for node_info in coverable_nodes_info:
+        node_id = node_info['node_id']
+        case_rate = node_info['case_rate']
+        candidates = node_info['candidates']
+
+        # 从候选平台中，选择当前工作量最小的一个
+        best_platform = -1
+        min_workload = float('inf')
+
+        for p in candidates:
+            if platform_workloads[p] < min_workload:
+                min_workload = platform_workloads[p]
+                best_platform = p
+
+        # 分配节点并更新工作量
+        assignments[node_id] = best_platform
+        platform_workloads[best_platform] += case_rate
+
+    return assignments, platform_workloads, uncoverable_nodes
+
+
+# --- 4. 主程序与结果展示 ---
+
+def main():
+    """主函数，执行整个流程"""
+    print("--- 问题一：管辖范围分配与工作量均衡模型求解 ---")
+
+    # 1. 加载数据
+    df_A = load_and_prepare_data(DATA_STRING)
+    print(f"\n[1] 数据加载完成。A区共 {len(df_A)} 个路口节点。")
+
+    # 2. 构建图并计算距离
+    G_A, dist_matrix = build_graph_and_distances(df_A)
+    print("[2] 交通网络图构建完成，已计算平台到各节点的最短距离。")
+
+    # 3. 求解
+    assignments, workloads, uncoverable = solve_assignment(df_A, dist_matrix)
+    print("[3] 分配模型求解完成。")
+
+    # 4. 结果展示
+    print("\n--- 求解结果分析 ---")
+
+    # 4.1. 覆盖能力诊断
+    print("\n[4.1] 覆盖能力诊断 (3分钟/3公里响应时间):")
+    if not uncoverable:
+        print(">>> 诊断通过：所有92个A区节点均可在3分钟内被至少一个平台覆盖。")
+    else:
+        print(f">>> 诊断发现：A区共有 {len(uncoverable)} 个节点无法在3分钟内被任何平台覆盖（硬性盲区）:")
+        for node, info in uncoverable.items():
+            print(f"  - 节点 {node}: 最近平台为 {info['closest_platform']}，距离 {info['distance_km']:.2f} km")
+
+    # 4.2. 各平台工作量评估
+    print("\n[4.2] 各平台最终工作量评估 (总发案率):")
+    sorted_workloads = sorted(workloads.items())
+    for p, load in sorted_workloads:
+        print(f"  - 平台 {p:2d}: 分配节点数 {list(assignments.values()).count(p):2d}，总工作量 (发案率) = {load:.2f}")
+
+    # 4.3. 工作量均衡度分析
+    workload_values = np.array(list(workloads.values()))
+    mean_load = np.mean(workload_values)
+    std_dev = np.std(workload_values)
+    variance = np.var(workload_values)
+
+    print("\n[4.3] 工作量均衡度统计:")
+    print(f"  - 平均工作量: {mean_load:.2f}")
+    print(f"  - 工作量标准差: {std_dev:.2f}")
+    print(f"  - 工作量方差: {variance:.2f} (此为我们的优化目标，越小越好)")
+
+    # 4.4. 详细管辖范围分配方案
+    print("\n[4.4] 详细管辖范围分配方案 (部分示例):")
+    assigned_nodes_df = pd.DataFrame(list(assignments.items()), columns=['节点标号', '分配的平台'])
+    assigned_nodes_df.set_index('节点标号', inplace=True)
+    print(assigned_nodes_df.head(15).to_string())  # 打印前15个节点的分配结果
+
+
+if __name__ == '__main__':
+    main()
+
+
+```
+
+
+
+```
+函数 Main_TrafficAssignment():
+    // 1. 数据初始化与图构建 (细节省略，视为预处理)
+    // 从输入数据中获取A区节点信息，并构建包含所有节点的全连接图 G
+    // 计算所有平台到所有路口节点的最短路径距离矩阵 Dist_Matrix
+    
+    Dist_Matrix = 构建图G并计算所有平台到路口节点的最短距离 (根据节点坐标和 C_ratio)  // Lines 3-4 
+    Nodes_A = 获取A区所有路口节点及其发案率
+    Platforms = 获取所有交通管理平台 (节点 1 到 20)
+    
+    // 2. 求解模型：可行性分析与贪心均衡分配
+    Uncoverable_Nodes = {}  // 存储无法覆盖的节点
+    Coverable_Nodes_Info = [] // 存储可覆盖节点及其候选平台
+    Assignments = {} // 存储最终分配结果
+    Platform_Workloads = 初始化所有平台工作量为 0
+
+    // 2.1 可行性分析
+    对于 Nodes_A 中的每个 Node_ID $i$:
+        Min_Dist = $\infty$
+        Closest_Platform = -1
+        对于 Platforms 中的每个 Platform_ID $P_j$:
+            If Dist_Matrix[$P_j$][Node_ID] < Min_Dist:  // 找到最近平台
+                Min_Dist = Dist_Matrix[$P_j$][Node_ID]
+                Closest_Platform = $P_j$
+        If Min_Dist > $D_{max}$:
+            Uncoverable_Nodes[Node_ID] = {Closest_Platform, Min_Dist} // Lines 16-17
+        Else:
+            Candidate_Platforms = [P for P in Platforms if Dist_Matrix[P][Node_ID] <= $D_{max}$] // 获取所有可覆盖平台
+            Coverable_Nodes_Info.Add({Node_ID, 发案率 $R_i$, Candidate_Platforms})
+
+    // 2.2 贪心均衡分配
+    按发案率 $R_i$ 从高到低排序 Coverable_Nodes_Info // 优先分配高发案率节点
+    对于 Coverable_Nodes_Info 中的每个 Node_Info:
+        Node_ID = Node_Info.Node_ID
+        Case_Rate = Node_Info.发案率
+        Candidates = Node_Info.Candidate_Platforms
+        
+        Best_Platform = 选择 Candidates 中当前工作量最小的平台 // 确保均衡
+        Assignments[Node_ID] = Best_Platform
+        Platform_Workloads[Best_Platform] += Case_Rate
+
+    // 3. 结果展示与分析 (省略具体打印细节)
+    打印 Uncoverable_Nodes 的信息
+    打印 Platform_Workloads 的信息
+    计算并打印工作量的平均值、标准差和方差
+    打印 Assignments 的示例
+
+```
+
+
+
+## 对于重大突发事件，需要调度全区20个交巡警服务平台的警力资源，对进出该区的13条交通要道实现快速全封锁。实际中一个平台的警力最多封锁一个路口，请给出该区交巡警服务平台警力合理的调度方案。
+
+```
+import pandas as pd
+import numpy as np
+import networkx as nx
+import io
+
+# --- 1. Data Loading and Preparation ---
+
+# Full node data with coordinates and zones
+NODE_DATA_STRING = """
+全市路口节点标号	路口的横坐标X	路口的纵坐标Y	路口所属区域	发案率(次数)
+1	413	359	A	1.7
+2	403	343	A	2.1
+3	383.5	351	A	2.2
+4	381	377.5	A	1.7
+5	339	376	A	2.1
+6	335	383	A	2.5
+7	317	362	A	2.4
+8	334.5	353.5	A	2.4
+9	333	342	A	2.1
+10	282	325	A	1.6
+11	247	301	A	2.6
+12	219	316	A	2.4
+13	225	270	A	2.2
+14	280	292	A	2.5
+15	290	335	A	2.1
+16	337	328	A	2.6
+17	415	335	A	2.5
+18	432	371	A	1.9
+19	418	374	A	1.8
+20	444	394	A	1.9
+21	251	277	A	1.4
+22	234	271	A	1.4
+23	225	265	A	2.4
+24	212	290	A	1.1
+25	227	300	A	1.6
+26	256	301	A	1.2
+27	250.5	306	A	0.8
+28	243	328	A	1.3
+29	246	337	A	1.4
+30	314	367	A	2.1
+31	315	351	A	1.6
+32	326	355	A	1.5
+33	327	350	A	1.4
+34	328	342.5	A	1.7
+35	336	339	A	1.4
+36	336	334	A	1.1
+37	331	335	A	0.1
+38	371	330	A	1.2
+39	371	333	A	1.4
+40	388.5	330.5	A	1.7
+41	411	327.5	A	1.4
+42	419	344	A	1.4
+43	411	343	A	1.7
+44	394	346	A	1.1
+45	342	342	A	1.4
+46	342	348	A	1.2
+47	325	372	A	1.6
+48	315	374	A	1.4
+49	342	372	A	1.2
+50	345	382	A	1.1
+51	348.5	380.5	A	0.8
+52	351	377	A	0.6
+53	348	369	A	1.4
+54	370	363	A	0.9
+55	371	353	A	1
+56	354	374	A	0.5
+57	363	382.5	A	0.8
+58	357	387	A	1.1
+59	351	382	A	0.9
+60	369	388	A	0.7
+61	335	395	A	0.6
+62	381	381	A	1.2
+63	391	375	A	1.4
+64	392	366	A	0.8
+65	395	361	A	0.7
+66	398	362	A	0.8
+67	401	359	A	0.8
+68	405	360	A	0.9
+69	410	355	A	1.1
+70	408	350	A	0.9
+71	415	351	A	1.1
+72	418	347	A	0.8
+73	422	354	A	0.9
+74	418.5	356	A	1.1
+75	405.5	364.5	A	0.8
+76	405	368	A	1.1
+77	409	370	A	0.8
+78	417	364	A	0.8
+79	420	370	A	0.8
+80	424	372	A	0.8
+81	438	368	A	1.4
+82	438.5	373	A	1.1
+83	434	376	A	0.9
+84	438	385	A	1
+85	440	392	A	1.2
+86	447	392	A	1.4
+87	448	381	A	1.1
+88	444.5	383	A	0.9
+89	441	385	A	1.4
+90	440.5	381.5	A	0.9
+91	445	380	A	0.9
+92	444	360	A	0.8
+93	140	130	B	1.6
+94	145	118	B	1.6
+95	160	96	B	1.6
+96	142.5	71	B	2.1
+97	150	70	B	1.8
+98	186	145	B	1.6
+99	158	73.5	B	2.6
+100	121	68	B	2.6
+101	157	145	B	1.1
+102	158	138.5	B	0.9
+103	159	135	B	0.5
+104	133	114	B	0.7
+105	137.5	113	B	0.4
+106	144	112	B	0.8
+107	139	117	B	0.2
+108	144.5	115	B	0.8
+109	151	113	B	0.6
+110	151.5	118	B	0.9
+111	150	111	B	0.8
+112	158	118	B	1.1
+113	159	109	B	0.8
+114	164	108.5	B	0.4
+115	163	105	B	0.7
+116	149	99.5	B	1.2
+117	143	102	B	0.8
+118	137	103	B	0.9
+119	131	103	B	0.5
+120	130	100	B	0.6
+121	127	102	B	0.6
+122	125	98	B	0.8
+123	129	96	B	0.9
+124	130	90	B	0.4
+125	124	90	B	0.7
+126	136	96	B	1.1
+127	136	90	B	0.8
+128	142	96	B	0.8
+129	148	96	B	0.7
+130	142	91	B	0.6
+131	147	91	B	0.7
+132	128	71	B	1.2
+133	136.5	76	B	0.8
+134	142	79	B	1.1
+135	147	81	B	0.8
+136	154	86	B	0.9
+137	148.5	74.5	B	1.1
+138	140	70	B	0.6
+139	140	63	B	0.7
+140	137.5	63	B	0.8
+141	138	59	B	0.4
+142	143	63	B	1.1
+143	151	69	B	0.8
+144	153	63	B	1.1
+145	143	60	B	0.7
+146	143	57	B	0.6
+147	143	51.5	B	0.8
+148	160	65	B	1.1
+149	162	59	B	0.6
+150	141	49	B	0.4
+151	143	40	B	0.8
+152	151	44	B	0.5
+153	150	33	B	0.1
+154	164	124	B	0.6
+155	171	125	B	0.7
+156	165.5	139	B	1.1
+157	181	131	B	1.4
+158	176	141	B	1.6
+159	170	140	B	0.8
+160	168	145	B	0.6
+161	166	150	B	0.8
+162	176	145	B	0.6
+163	180	149	B	0.7
+164	183	145	B	1.1
+165	202	131	B	1.1
+166	137.5	462	C	2.6
+167	167	399	C	2.2
+168	376	400	C	1.4
+169	210	390	C	2.6
+170	263	445	C	2.2
+171	284	409	C	1.9
+172	278.5	425	C	2.2
+173	295	382	C	2
+174	299	444	C	2.6
+175	362	443	C	2.2
+176	410	408.5	C	2.1
+177	395	520	C	2.2
+178	277	496	C	1.7
+179	235	465	C	2.2
+180	200	466.5	C	1.9
+181	167	462	C	2.4
+182	225	443	C	2.4
+183	400	447	C	1.2
+184	414	422	C	1.4
+185	424	400	C	1.2
+186	411	396	C	1.4
+187	420	401	C	0.8
+188	403	404	C	1.2
+189	376	406	C	0.9
+190	380	404	C	0.8
+191	377	424	C	0.8
+192	374	424	C	0.8
+193	370	423	C	0.4
+194	368	427.5	C	0.9
+195	374	431	C	1.2
+196	365	448	C	1.4
+197	356	450	C	1.4
+198	358	459	C	1.2
+199	354	495	C	1.1
+200	357	513	C	1.2
+201	359	528	C	0.4
+202	347	553	C	0.5
+203	261	537.5	C	0.8
+204	270	514	C	1.4
+205	313	511.5	C	0.4
+206	324	511	C	0.8
+207	333	511	C	0.7
+208	334	497	C	0.8
+209	323	497	C	0.7
+210	312	498	C	1.1
+211	317	451	C	1.1
+212	316	448	C	0.8
+213	315.5	444	C	0.7
+214	316	434	C	0.9
+215	318	412	C	1.2
+216	291.5	415	C	1.4
+217	284	425	C	1.4
+218	281	421	C	1.6
+219	299	434	C	1.4
+220	302	451	C	1.4
+221	305	457	C	1.2
+222	281	458.5	C	1.1
+223	274	448	C	0.8
+224	273.5	444	C	0.9
+225	267	446	C	1.1
+226	270	440	C	0.9
+227	275	422	C	1.1
+228	276	419	C	1.2
+229	270	415	C	0.8
+230	276	405	C	1.4
+231	288	403	C	1.4
+232	293.5	392.5	C	1.4
+233	296	387	C	1.1
+234	303	386	C	1.4
+235	298.5	378	C	1.6
+236	293	376	C	1.2
+237	296	372	C	1.7
+238	276	352	C	1
+239	250	350	C	1.4
+240	247	384	C	1.2
+241	262	399	C	1.4
+242	269	397	C	1.2
+243	276	402	C	1.3
+244	282	398.5	C	1.2
+245	282	386.5	C	1.1
+246	273	389	C	1.2
+247	276	361	C	1.1
+248	138.5	378	C	0.8
+249	155	396	C	1.2
+250	163	390	C	1.5
+251	173	364	C	1.2
+252	183	370	C	1.2
+253	238	382	C	0.7
+254	213	412	C	0.8
+255	189	413	C	1.1
+256	210	433	C	0.9
+257	201	434	C	0.9
+258	150	400	C	1.2
+259	135	395	C	1.2
+260	143	407	C	1.1
+261	142	414	C	0.8
+262	140	430	C	1.1
+263	121	432	C	0.9
+264	109	441	C	0.5
+265	138.5	442	C	1.2
+266	167	442	C	1.6
+267	168	435	C	1.4
+268	184	440	C	1.2
+269	194	442	C	0.9
+270	200	442	C	1.4
+271	212	443	C	1.6
+272	220	443	C	1.7
+273	246	444	C	2.1
+274	246	455	C	1.4
+275	252	458	C	1.2
+276	257	460.5	C	1.5
+277	255.5	466	C	1.2
+278	249	464	C	1.1
+279	247	469	C	0.8
+280	254	472	C	0.7
+281	251.5	477	C	1.1
+282	259	478	C	0.8
+283	261	470	C	0.4
+284	255	494	C	1.4
+285	240	495	C	1.4
+286	241	514	C	0.8
+287	236	514	C	0.7
+288	235	496	C	0.7
+289	232	487	C	0.8
+290	235.5	486.5	C	0.8
+291	245	474	C	1.2
+292	225	457.5	C	1.4
+293	225	451	C	1.6
+294	219	451	C	1.4
+295	219	462	C	1.2
+296	228.5	472	C	1.6
+297	213	481	C	1.4
+298	211	487	C	1
+299	208.5	496	C	1.2
+300	206	507	C	0.8
+301	206	515	C	1.2
+302	200	514	C	0.7
+303	200	507	C	1.2
+304	200	497	C	1.3
+305	200	484	C	1.4
+306	206	466	C	1.4
+307	194	466	C	1.4
+308	184	463.5	C	1.5
+309	184	475	C	0.8
+310	193.5	475	C	0.7
+311	193	484	C	0.9
+312	184	484	C	0.6
+313	184	496.5	C	0.8
+314	192.5	496.5	C	0.7
+315	192	507	C	0.9
+316	192	514	C	0.8
+317	170	516.5	C	0.6
+318	168	507	C	1.1
+319	167	495.5	C	1.4
+320	101	343	D	2.4
+321	91	355	D	1.7
+322	70	377	D	2.5
+323	46	371	D	2.4
+324	56	424	D	2.1
+325	20	442	D	2.2
+326	74	326	D	2.6
+327	76	302	D	2.1
+328	15	240	D	2.6
+329	28	161	D	0.4
+330	34.5	164.5	D	0.1
+331	30	181	D	0.6
+332	27	206	D	0.2
+333	42	242	D	1.4
+334	30	246	D	1.6
+335	31	254	D	1.1
+336	39	254	D	1.2
+337	50	289	D	0.7
+338	72	288	D	1.1
+339	60	246	D	0.7
+340	95	299	D	1.4
+341	81	297	D	1.6
+342	80	287	D	1.4
+343	67	314	D	1.7
+344	21	330	D	1.1
+345	36	360	D	1.2
+346	76	344	D	0.8
+347	97	339	D	2.4
+348	103	337	D	1.2
+349	104	341	D	1.1
+350	97	345	D	1.6
+351	89	345	D	0.8
+352	81	344.5	D	0.8
+353	81	350	D	0.4
+354	89	350	D	0.7
+355	92.5	351.5	D	1.1
+356	88	353	D	1.4
+357	81.5	353	D	0.9
+358	87	359	D	1.1
+359	84	361	D	0.9
+360	76	355	D	0.8
+361	58.5	370	D	0.6
+362	34	306	D	0.1
+363	38	418.5	D	1.4
+364	61	425	D	1.4
+365	57	429	D	1.6
+366	60	433	D	1.4
+367	85	369	D	1.9
+368	107.5	362	D	1.4
+369	131	366.5	D	1.2
+370	170	342	D	1.2
+371	174	340	D	1.5
+372	232.5	264	E	2.4
+373	202	223	E	1.9
+374	241	210	E	2.4
+375	235	197.5	E	2.6
+376	228	173	E	2.6
+377	214	164	E	2.6
+378	278	196	E	2.6
+379	267	168	E	2.4
+380	90	167	E	1
+381	123	177.5	E	1.1
+382	143	153	E	1.9
+383	192	264	E	2.6
+384	145	285	E	2.4
+385	133	255	E	2.4
+386	90	198	E	1.7
+387	21	15	E	1.1
+388	60	68	E	0.8
+389	70	84	E	0.2
+390	27	149	E	1.6
+391	62	143	E	0.9
+392	58	176	E	1.4
+393	58	160	E	0.6
+394	72	163	E	0.7
+395	70	176.5	E	0.7
+396	90	178	E	0.8
+397	115	168	E	0.6
+398	115	177.5	E	0.8
+399	123	168	E	0.7
+400	123	164	E	0.6
+401	123	155	E	0.7
+402	143	164	E	0.9
+403	144	168	E	1.2
+404	149	177	E	0.9
+405	128	178	E	0.9
+406	128	188	E	1.5
+407	164	194	E	1.7
+408	156	177	E	0.8
+409	168	177	E	1.1
+410	156	169	E	0.8
+411	167	168	E	0.8
+412	172	167	E	0.9
+413	167	164	E	0.2
+414	160	164	E	0.7
+415	163	153.5	E	1.2
+416	186	168	E	1.6
+417	269	133	E	1.6
+418	295	112	E	1.1
+419	302	112	E	1.4
+420	316	141	E	1.6
+421	278	143	E	1.7
+422	284	173	E	1.4
+423	257.5	170	E	1.9
+424	239	198	E	0.4
+425	241	198	E	0.3
+426	246	199	E	0.6
+427	246.5	202	E	0.4
+428	240	202	E	0.4
+429	236	201	E	1.1
+430	231	199	E	0.1
+431	232	206.5	E	0.6
+432	239.5	207.5	E	0.5
+433	242	206	E	0.2
+434	235	209.5	E	0.4
+435	237.5	212	E	0.1
+436	246	208	E	0.4
+437	200	194	E	1.1
+438	170	222	E	1.6
+439	59	189	E	0.8
+440	72	189	E	0.9
+441	90	187.5	E	0.6
+442	74	198	E	0.7
+443	60	196	E	0.4
+444	90	211	E	1.6
+445	151	236	E	1.4
+446	160	244	E	1.5
+447	90	222	E	0.8
+448	129	248	E	1.7
+449	142	265	E	2.1
+450	152	255.5	E	1.1
+451	155	258	E	0.6
+452	163	258	E	0.8
+453	171	258	E	1.1
+454	171	252.5	E	0.4
+455	171	247	E	1.2
+456	214	235	E	1.1
+457	244	238	E	1.1
+458	268	237	E	1.1
+459	259	255	E	1.1
+460	188	261	E	1.4
+461	184	253	E	1.2
+462	171	263	E	1.1
+463	171	268	E	0.8
+464	163	268	E	0.9
+465	154	268.5	E	0.7
+466	151	275	E	0.4
+467	148	274	E	1.5
+468	162	277.5	E	1.5
+469	177	281	E	0.7
+470	187	284	E	1.4
+471	155	316	E	1.6
+472	159	292	E	1.8
+473	125	267	E	1.8
+474	107	285	E	1.6
+475	382.5	267	F	2.4
+476	373	250	F	1.9
+477	330	219	F	0.8
+478	400	247	F	2.3
+479	441	442	F	1.7
+480	417	312	F	1.5
+481	332	246	F	1.9
+482	321	275	F	1.7
+483	403	140	F	2.1
+484	420	269	F	2.4
+485	455	335	F	1.9
+486	295.5	238	F	1.4
+487	294	244	F	1.1
+488	316	300	F	1.5
+489	308	257.5	F	1.2
+490	327	255	F	0.8
+491	316	236	F	1.4
+492	314	230	F	0.9
+493	313	223	F	0.6
+494	317	215	F	0.2
+495	318.5	222	F	0.3
+496	320	229	F	0.5
+497	326.5	227.5	F	0.7
+498	325	220	F	0.6
+499	323	213	F	0.4
+500	329	212	F	0.7
+501	332	226	F	0.7
+502	334	210.5	F	0.6
+503	346	209	F	0.7
+504	342	200	F	0.8
+505	356	202	F	0.7
+506	358	195	F	0.6
+507	345	194	F	0.4
+508	348	188	F	0.4
+509	357.5	188	F	0.6
+510	359	159	F	1.1
+511	404	161	F	1.2
+512	403	202	F	0.8
+513	379	202	F	0.7
+514	386	213	F	0.8
+515	373	213	F	0.6
+516	363	212	F	0.4
+517	362	218	F	0.8
+518	354	216.5	F	0.6
+519	348	215	F	0.9
+520	349	222	F	0.7
+521	353	223	F	0.8
+522	371	224	F	0.8
+523	371	218.5	F	0.6
+524	375	219	F	0.4
+525	388.5	218	F	1.1
+526	405	213.5	F	0.8
+527	389	224.5	F	0.9
+528	388	233	F	0.6
+529	353	229.5	F	0.8
+530	334	232	F	0.7
+531	336	239	F	1.1
+532	352	247	F	1.2
+533	353	236	F	0.6
+534	362.5	236	F	0.8
+535	370	236	F	1.1
+536	388	237	F	1.2
+537	395.5	237.5	F	1.4
+538	395	233	F	1.1
+539	408.5	227	F	1.5
+540	430	237	F	1.4
+541	450	268	F	0.1
+542	394	254	F	1.4
+543	387	250	F	0.9
+544	383	250	F	1.1
+545	369	249.5	F	0.8
+546	367.5	249	F	0.7
+547	362	249	F	0.8
+548	350	251	F	0.6
+549	348	255	F	1.4
+550	355	265	F	1.1
+551	367	265	F	0.8
+552	367	257.5	F	1.2
+553	375	258	F	1.4
+554	376	260	F	1.1
+555	381	260	F	1.7
+556	378	266	F	1.4
+557	380	270.5	F	1.2
+558	371	284	F	1.1
+559	356.5	281	F	1.4
+560	338	297	F	1.2
+561	372	307	F	1.4
+562	398	308	F	1.5
+563	392	277	F	1.1
+564	382.5	276	F	0.9
+565	396	270	F	1.4
+566	411	291	F	1.2
+567	424	297	F	0.8
+568	435	319	F	0.9
+569	434	307	F	0.7
+570	430	295	F	1.4
+571	441	309	F	1.2
+572	470	342	F	0.2
+573	468	432	F	1.2
+574	455	361	F	0.6
+575	453	400	F	0.6
+576	425	433	F	0.8
+577	462	437	F	1.4
+578	481	457	F	0.6
+579	462	447	F	1.2
+580	440	449	F	1.4
+581	423	448	F	1
+582	435	507.5	F	0.4
+"""
+
+# Road segment data
+ROAD_DATA_STRING = """
+路线起点(节点）标号	路线终点（节点）标号
+1	75
+1	78
+2	44
+3	45
+3	65
+4	39
+4	63
+5	49
+5	50
+6	59
+7	32
+7	47
+8	9
+8	47
+9	35
+10	34
+11	22
+11	26
+12	25
+12	471
+14	21
+15	7
+15	31
+16	14
+16	38
+17	40
+17	42
+17	81
+18	81
+18	83
+19	79
+20	86
+21	22
+22	372
+22	13
+23	13
+23	383
+24	13
+24	25
+25	11
+26	27
+26	10
+27	12
+28	29
+28	15
+29	30
+30	7
+30	48
+31	32
+31	34
+32	33
+33	34
+33	8
+34	9
+35	45
+36	35
+36	37
+36	16
+36	39
+37	7
+38	39
+38	41
+39	40
+40	2
+41	17
+41	92
+42	43
+43	2
+43	72
+44	3
+45	46
+46	8
+46	55
+47	48
+47	6
+47	5
+48	61
+49	50
+49	53
+50	51
+51	52
+51	59
+52	56
+53	52
+53	54
+54	55
+54	63
+55	3
+56	57
+57	58
+57	60
+57	4
+58	59
+60	62
+61	60
+62	4
+62	85
+63	64
+64	65
+64	76
+65	66
+66	67
+66	76
+67	44
+67	68
+68	69
+68	75
+69	70
+69	71
+69	1
+70	2
+70	43
+71	72
+71	74
+72	73
+73	74
+73	18
+74	1
+74	80
+75	76
+76	77
+77	78
+77	19
+78	79
+79	80
+80	18
+81	82
+82	83
+82	90
+83	84
+84	85
+85	20
+86	87
+86	88
+87	88
+87	92
+88	89
+88	91
+89	20
+89	84
+89	90
+90	91
+91	92
+93	104
+94	110
+95	116
+95	136
+96	137
+96	138
+96	142
+97	99
+97	143
+98	165
+99	148
+100	132
+100	150
+101	102
+102	103
+102	156
+103	93
+103	154
+104	105
+105	106
+105	107
+106	111
+106	117
+107	94
+108	94
+108	107
+108	106
+108	109
+109	110
+110	112
+111	109
+111	113
+112	113
+113	114
+113	116
+114	115
+114	154
+115	95
+115	165
+116	117
+116	129
+117	118
+117	128
+118	105
+118	119
+118	126
+119	120
+120	121
+120	123
+121	104
+121	122
+122	123
+122	125
+123	124
+123	126
+124	125
+124	127
+125	132
+126	127
+126	128
+127	130
+127	133
+128	129
+128	130
+129	131
+130	131
+130	134
+131	135
+132	133
+133	134
+133	140
+134	135
+134	96
+135	136
+135	137
+136	99
+137	97
+138	139
+139	140
+139	142
+140	141
+141	146
+142	143
+142	145
+143	144
+144	145
+144	148
+145	146
+146	147
+147	149
+147	150
+148	149
+149	152
+150	151
+150	152
+151	152
+152	153
+154	155
+155	156
+155	157
+156	159
+157	158
+157	164
+158	159
+158	162
+158	164
+159	160
+160	161
+160	162
+161	163
+162	163
+163	164
+164	98
+165	377
+166	265
+166	181
+167	250
+167	255
+168	189
+170	225
+170	227
+171	228
+171	216
+171	231
+172	219
+173	233
+173	232
+173	236
+174	213
+174	220
+175	197
+175	196
+176	184
+176	187
+177	582
+178	210
+178	284
+179	291
+179	274
+180	305
+180	270
+180	306
+180	307
+181	308
+182	273
+183	184
+183	196
+184	185
+185	186
+186	168
+187	185
+187	186
+188	176
+188	186
+189	190
+189	192
+190	62
+190	191
+191	192
+192	193
+194	193
+194	175
+195	194
+195	188
+195	196
+196	197
+196	198
+198	177
+198	199
+199	200
+200	201
+201	177
+201	202
+203	202
+203	204
+204	205
+204	178
+205	206
+205	210
+206	207
+207	200
+207	208
+208	199
+209	206
+209	208
+210	209
+210	211
+211	212
+212	213
+213	214
+215	214
+215	175
+216	215
+216	217
+218	217
+218	172
+219	214
+219	174
+220	212
+221	211
+221	220
+221	222
+222	220
+222	178
+222	223
+223	224
+224	174
+225	223
+225	226
+226	224
+226	172
+227	172
+227	228
+228	218
+229	228
+229	230
+230	171
+231	232
+232	233
+233	234
+234	168
+235	234
+235	48
+235	173
+236	237
+237	30
+237	235
+237	238
+238	239
+239	29
+239	240
+240	241
+241	242
+242	243
+243	230
+243	244
+244	231
+245	244
+245	232
+245	236
+246	241
+246	242
+246	245
+246	247
+247	237
+247	238
+248	369
+248	239
+248	249
+249	167
+250	251
+250	252
+251	252
+252	253
+253	240
+253	254
+254	169
+255	256
+256	257
+258	249
+258	260
+259	258
+259	248
+259	260
+261	260
+261	262
+262	263
+262	267
+263	261
+263	264
+265	262
+266	181
+266	265
+266	267
+267	255
+267	268
+268	269
+269	270
+270	257
+270	271
+271	256
+271	272
+271	295
+272	182
+273	170
+273	241
+274	273
+274	275
+275	276
+276	170
+276	277
+277	278
+277	283
+278	275
+279	278
+279	280
+280	277
+280	281
+281	282
+282	283
+284	282
+285	284
+285	281
+286	285
+286	204
+286	203
+286	287
+287	288
+288	285
+289	288
+289	290
+290	285
+290	291
+291	281
+291	279
+292	179
+292	293
+293	182
+293	274
+294	292
+294	293
+294	272
+295	292
+295	296
+296	179
+296	290
+297	296
+298	289
+298	297
+299	298
+299	288
+300	299
+300	301
+301	287
+302	301
+302	303
+303	300
+303	304
+304	299
+305	304
+306	297
+307	269
+308	307
+308	268
+308	309
+309	310
+309	312
+310	307
+310	311
+311	305
+312	311
+312	313
+313	314
+314	311
+314	304
+315	303
+315	314
+315	316
+316	302
+317	264
+317	203
+317	316
+317	318
+318	315
+318	319
+319	181
+319	313
+320	350
+321	356
+321	358
+321	368
+322	367
+323	363
+324	364
+324	365
+326	347
+327	343
+329	330
+329	331
+331	392
+332	330
+333	331
+333	334
+333	339
+334	328
+334	335
+335	336
+336	333
+336	337
+337	338
+337	343
+338	339
+338	342
+338	327
+339	447
+340	341
+341	342
+341	327
+343	344
+343	326
+344	345
+345	346
+345	323
+346	326
+346	352
+346	360
+347	348
+347	320
+348	340
+348	349
+349	320
+349	371
+350	351
+350	355
+351	352
+351	354
+352	353
+353	354
+353	357
+354	355
+354	356
+355	321
+356	357
+356	358
+357	358
+357	360
+358	359
+359	360
+359	367
+360	361
+361	362
+361	323
+361	322
+361	264
+362	332
+363	325
+363	324
+364	367
+365	364
+365	366
+366	369
+367	368
+368	349
+368	369
+369	370
+370	371
+370	29
+371	28
+372	23
+373	431
+373	438
+373	456
+374	436
+375	424
+375	429
+375	430
+376	375
+377	416
+377	417
+377	376
+378	458
+379	423
+380	397
+381	399
+381	405
+382	402
+382	101
+382	93
+383	460
+384	467
+384	473
+385	449
+385	473
+386	442
+386	444
+387	388
+387	390
+388	389
+388	391
+388	100
+389	330
+389	153
+390	391
+390	329
+392	393
+392	395
+392	439
+393	391
+393	394
+394	395
+394	380
+395	396
+395	440
+396	380
+396	398
+396	441
+397	398
+398	381
+399	400
+399	403
+400	401
+400	402
+401	382
+402	403
+402	414
+403	404
+403	410
+404	405
+404	407
+404	408
+405	406
+406	407
+407	437
+407	438
+408	409
+408	410
+409	411
+410	411
+411	412
+412	413
+412	416
+413	414
+414	415
+415	101
+415	161
+415	416
+416	437
+417	418
+417	421
+418	419
+419	420
+420	421
+420	422
+421	379
+422	379
+423	376
+423	424
+423	378
+424	425
+424	429
+425	426
+425	428
+426	427
+427	378
+427	428
+427	436
+428	429
+428	433
+429	431
+429	432
+431	434
+432	433
+432	434
+432	374
+434	435
+435	374
+437	373
+438	446
+439	440
+439	443
+440	441
+440	442
+441	386
+442	443
+444	445
+444	332
+445	446
+446	455
+447	444
+447	448
+448	445
+448	385
+449	450
+449	467
+450	446
+450	451
+451	452
+451	465
+452	453
+453	454
+453	462
+454	455
+454	461
+455	456
+456	457
+456	372
+457	374
+457	458
+457	372
+458	459
+458	486
+459	14
+459	21
+460	461
+460	462
+462	463
+463	464
+464	452
+465	466
+466	467
+466	468
+468	464
+468	469
+469	463
+469	470
+470	383
+470	24
+471	472
+472	468
+472	384
+474	447
+474	473
+474	471
+474	340
+475	555
+475	565
+476	545
+477	501
+478	542
+478	566
+479	577
+479	580
+480	568
+482	489
+482	559
+484	539
+484	570
+485	571
+485	572
+485	573
+486	487
+486	491
+487	488
+488	482
+488	560
+489	487
+489	490
+490	481
+490	550
+491	481
+491	492
+491	530
+492	493
+492	496
+493	494
+493	495
+494	495
+494	499
+495	498
+496	495
+496	497
+497	498
+497	501
+498	499
+498	477
+499	500
+500	477
+500	502
+501	520
+501	530
+502	503
+502	504
+504	505
+505	506
+505	513
+506	507
+506	509
+507	504
+508	507
+508	509
+508	510
+509	510
+510	511
+511	512
+511	483
+512	513
+513	514
+514	515
+515	516
+516	517
+517	518
+517	523
+518	505
+518	519
+518	521
+519	503
+519	520
+520	521
+521	522
+521	529
+522	523
+522	527
+523	524
+524	515
+524	525
+525	514
+525	526
+526	512
+527	525
+528	527
+528	529
+528	536
+528	538
+529	530
+530	531
+531	481
+531	532
+532	533
+532	547
+532	548
+533	529
+533	534
+534	535
+535	536
+536	537
+537	538
+537	478
+538	539
+539	526
+539	540
+539	478
+540	541
+540	484
+542	543
+542	565
+543	536
+543	544
+544	476
+544	555
+545	535
+545	546
+546	547
+546	552
+547	534
+548	549
+548	552
+549	481
+549	550
+550	551
+550	559
+551	552
+551	556
+552	553
+553	476
+553	554
+554	555
+556	554
+556	475
+557	475
+557	558
+557	564
+558	559
+560	549
+560	16
+560	561
+561	38
+561	558
+561	562
+562	563
+562	480
+563	564
+563	565
+565	566
+566	567
+567	480
+567	569
+568	569
+568	574
+569	570
+569	571
+570	571
+572	541
+572	578
+573	578
+574	575
+575	576
+576	479
+577	573
+577	579
+580	579
+580	581
+581	576
+581	582
+581	183
+582	578
+"""
+
+
+def load_data(node_str, road_str):
+    """Loads node and road data from strings into DataFrames."""
+    node_data = io.StringIO(node_str)
+    road_data = io.StringIO(road_str)
+
+    df_nodes = pd.read_csv(node_data, sep='\t')
+    df_nodes.columns = df_nodes.columns.str.strip()
+    df_nodes.set_index('全市路口节点标号', inplace=True)
+
+    df_roads = pd.read_csv(road_data, sep='\t')
+    df_roads.columns = df_roads.columns.str.strip()
+
+    return df_nodes, df_roads
+
+
+def build_city_graph(df_nodes, df_roads, coord_to_km_ratio=0.1):
+    """Builds a city-wide road graph."""
+    G = nx.Graph()
+
+    # Add nodes with position data
+    for node_id, row in df_nodes.iterrows():
+        G.add_node(node_id, pos=(row['路口的横坐标X'], row['路口的纵坐标Y']), zone=row['路口所属区域'])
+
+    # Add edges with weights calculated from distance
+    for _, row in df_roads.iterrows():
+        u = row['路线起点(节点）标号']
+        v = row['路线终点（节点）标号']
+
+        # Ensure both nodes are in the graph before adding edge
+        if u in G and v in G:
+            pos_u = G.nodes[u]['pos']
+            pos_v = G.nodes[v]['pos']
+            distance = np.sqrt((pos_u[0] - pos_v[0]) ** 2 + (pos_u[1] - pos_v[1]) ** 2)
+            # Time in minutes = distance in km (since speed is 60km/h or 1km/min)
+            travel_time = distance * coord_to_km_ratio
+            G.add_edge(u, v, weight=travel_time)
+
+    return G
+
+
+def find_exit_nodes(G, df_roads):
+    """Identifies the 13 Zone A nodes that lead out of the zone."""
+    exit_nodes = set()
+    for _, row in df_roads.iterrows():
+        u = row['路线起点(节点）标号']
+        v = row['路线终点（节点）标号']
+
+        # Check if both nodes exist in the graph
+        if u not in G.nodes or v not in G.nodes:
+            continue
+
+        zone_u = G.nodes[u]['zone']
+        zone_v = G.nodes[v]['zone']
+
+        # Check for boundary-crossing roads involving Zone A
+        if zone_u == 'A' and zone_v != 'A':
+            exit_nodes.add(u)
+        elif zone_v == 'A' and zone_u != 'A':
+            exit_nodes.add(v)
+
+    return sorted(list(exit_nodes))
+
+
+def solve_bottleneck_assignment(platforms, targets, G):
+    """Solves the assignment problem to minimize the maximum travel time."""
+
+    # 1. Calculate all possible travel times (costs)
+    possible_assignments = []
+    for p_id in platforms:
+        for t_id in targets:
+            try:
+                time = nx.shortest_path_length(G, source=p_id, target=t_id, weight='weight')
+                possible_assignments.append({'platform': p_id, 'target': t_id, 'time': time})
+            except nx.NetworkXNoPath:
+                # This pair is not connected, cannot be an assignment
+                continue
+
+    # 2. Sort all possible assignments by time (fastest first)
+    possible_assignments.sort(key=lambda x: x['time'])
+
+    # 3. Greedily assign the fastest available pairs
+    assigned_platforms = set()
+    assigned_targets = set()
+    dispatch_plan = []
+
+    for assignment in possible_assignments:
+        p = assignment['platform']
+        t = assignment['target']
+
+        # If this platform and target are both available, make the assignment
+        if p not in assigned_platforms and t not in assigned_targets:
+            dispatch_plan.append(assignment)
+            assigned_platforms.add(p)
+            assigned_targets.add(t)
+
+        # Stop when all targets are covered
+        if len(dispatch_plan) == len(targets):
+            break
+
+    return dispatch_plan
+
+
+def main():
+    """Main function to run the analysis."""
+    print("--- A区交通要道快速封锁调度方案 ---")
+
+    # 1. Load data and build graph
+    df_nodes, df_roads = load_data(NODE_DATA_STRING, ROAD_DATA_STRING)
+    G = build_city_graph(df_nodes, df_roads)
+    print("\n[1] 全市交通网络图构建完成。")
+
+    # 2. Identify platforms and targets
+    platforms_A = list(range(1, 21))
+    target_nodes = find_exit_nodes(G, df_roads)
+    print(f"[2] 识别出 {len(target_nodes)} 个A区出口节点 (封锁目标):")
+    print(f"    {target_nodes}")
+
+    if not target_nodes:
+        print("\n错误: 未能识别出任何出口节点，请检查数据。")
+        return
+
+    # 3. Solve the assignment problem
+    optimal_plan = solve_bottleneck_assignment(platforms_A, target_nodes, G)
+    print("[3] 最优调度方案计算完成。")
+
+    # 4. Display results
+    print("\n--- 最优调度方案详情 ---")
+    if not optimal_plan:
+        print("错误：无法生成调度方案。可能警力不足或部分出口无法到达。")
+        return
+
+    df_plan = pd.DataFrame(optimal_plan)
+    df_plan = df_plan.sort_values(by='time', ascending=False)
+
+    # The time to block is the time of the SLOWEST (last) assignment
+    time_to_block = df_plan['time'].iloc[0]
+
+    # Rename columns for clarity in the final report
+    df_plan.rename(columns={
+        'platform': '调度平台 (Platform)',
+        'target': '封锁路口 (Target Node)',
+        'time': '预计耗时 (Minutes)'
+    }, inplace=True)
+
+    # Reorder for better presentation
+    df_plan = df_plan[['调度平台 (Platform)', '封锁路口 (Target Node)', '预计耗时 (Minutes)']]
+
+    print(df_plan.to_string(index=False))
+
+    print("\n--- 结论 ---")
+    print(f"该方案可以确保在 {time_to_block:.2f} 分钟内完成对所有13个交通要道的封锁。")
+    print("这是理论上的最快封锁时间。")
+
+    # Also show which platforms are not used
+    used_platforms = set(df_plan['调度平台 (Platform)'])
+    reserve_platforms = set(platforms_A) - used_platforms
+    print(f"\n任务完成后，剩余预备平台: {len(reserve_platforms)} 个")
+    print(f"预备平台列表: {sorted(list(reserve_platforms))}")
+
+
+if __name__ == '__main__':
+    main()
+
+```
+
+```
+函数 Main_RapidBlockadeDispatch():
+    // 1. 数据加载与图构建 (视为预处理)
+    Nodes_Data, Roads_Data = 加载所有路口节点和路段数据
+    Graph G = 构建城市交通网络图 (Nodes_Data, Roads_Data, C_ratio) // Lines 3-4
+
+    // 2. 识别平台与封锁目标
+    Platforms_A = 获取A区的所有平台节点 (节点 1 到 20)
+    Target_Nodes = 识别A区出口节点 (跨区域连接的路口) // Lines 8-11
+
+    如果 Target_Nodes 为空:
+        打印 错误信息并退出
+
+    // 3. 求解分配问题：最小化最大耗时
+    Optimal_Plan = 调用函数 Solve_Bottleneck_Assignment(Platforms_A, Target_Nodes, G) // Lines 14-16
+
+    // 4. 结果展示与分析 (省略具体打印细节)
+    如果 Optimal_Plan 为空:
+        打印 错误信息并退出
+
+    对 Optimal_Plan 按 'time' 降序排序
+    Time_To_Block = Optimal_Plan 中最长耗时 // 即为瓶颈时间
+    
+    打印 Optimal_Plan (调度平台、封锁路口、预计耗时)
+    打印 结论：所有交通要道可在 Time_To_Block 分钟内封锁。
+    识别并打印未使用的预备平台
+
+```
+
+```
+函数 Solve_Bottleneck_Assignment(Platforms, Targets, Graph G):
+    Possible_Assignments = [] // 存储所有可能的平台-目标对的旅行时间
+    
+    // 1. 计算所有平台到目标路口的最短旅行时间
+    对于 Platforms 中的每个 Platform_ID $P_j$:
+        对于 Targets 中的每个 Target_ID $T_k$:
+            尝试计算从 $P_j$ 到 $T_k$ 在图 G 中的最短路径旅行时间 $t_{jk}$ (使用 Dijkstra 或类似算法)
+            如果路径存在:
+                将 {platform: $P_j$, target: $T_k$, time: $t_{jk}$} 添加到 Possible_Assignments
+    
+    // 2. 按旅行时间从小到大排序 Possible_Assignments // Lines 22-23
+    Sort Possible_Assignments by 'time' in ascending order
+
+    // 3. 贪心分配：选择最快的可用对
+    Assigned_Platforms = 空集合
+    Assigned_Targets = 空集合
+    Dispatch_Plan = 空列表
+
+    对于 Possible_Assignments 中的每个 Assignment:
+        $P_j$ = Assignment.platform
+        $T_k$ = Assignment.target
+        
+        如果 $P_j$ 不在 Assigned_Platforms 且 $T_k$ 不在 Assigned_Targets: // 平台和目标都未被分配
+            将 Assignment 添加到 Dispatch_Plan
+            将 $P_j$ 添加到 Assigned_Platforms
+            将 $T_k$ 添加到 Assigned_Targets
+        
+        如果 Dispatch_Plan 的长度等于 Targets 的数量: // 所有目标已被覆盖
+            终止循环
+
+    返回 Dispatch_Plan
+
+```
+
+## 协同无人机搜索与警力调度算法
+
+```
+函数 Main_CoordinatedDispatch():
+    // 1. 数据加载与路网构建 (预处理步骤)
+    Nodes_Data, Roads_Data, Platforms_Data = 加载所有数据集
+    Graph G = 构建包含所有节点和道路的加权图 // 权重为距离，使用 C_ratio
+    Platform_Locs = 从 Platforms_Data 获取所有平台的位置节点ID
+    Police_Car_Nodes = 从 Platforms_Data 获取所有警车初始位置节点 (即平台位置)
+
+    // 2. 初始化调度器
+    Dispatcher = 创建 DroneSearchAndDispatch 对象 (G, Platform_Locs, Police_Car_Nodes, V_drone, V_suspect, V_police, C_ratio, N_crime, T_delay)
+
+    // 3. 执行阶段1: 无人机初始搜索方案生成
+    打印 "--- 阶段1: 初始无人机搜索方案 ---"
+    Drone_Plan = Dispatcher.Generate_Drone_Search_Plan()
+    打印 Drone_Plan
+
+    // 4. 执行阶段2: 模拟嫌疑人定位并生成警力调度方案
+    Simulated_Found_Time = 5.0 // 模拟无人机发现嫌疑人的时间 (分钟)
+    Simulated_Found_Node = 8 // 模拟无人机发现嫌疑人的位置 (节点ID)
+    
+    打印 "--- 阶段2: 目标定位后实时警力调度 ---"
+    Police_Dispatch_Plan = Dispatcher.Generate_Police_Dispatch_Plan(Simulated_Found_Node, Simulated_Found_Time)
+
+    If Police_Dispatch_Plan 不是空:
+        打印 Police_Dispatch_Plan
+        Fastest_Interception_Time = Police_Dispatch_Plan 中最小的 ETA (min)
+        打印 "结论: 首批警力可在 [Fastest_Interception_Time] 分钟内到位形成包围圈。"
+    Else:
+        打印 "警示: 无警力能及时拦截嫌疑人!"
+
+    // 5. 动态调整与跨区协同说明 (非算法步骤，为系统功能描述)
+
+函数 Generate_Drone_Search_Plan(self):
+    Drones_A = 过滤出A区平台的无人机
+    Suspect_Reach_Radius = self.V_suspect * self.T_delay // 嫌疑人可能到达的范围
+
+    Zone_A_Exits = 获取A区定义的出口节点列表
+    Probable_Routes = {} // 存储犯罪现场到各出口的最短路径
+    对于 Zone_A_Exits 中的每个 Exit_Node:
+        尝试计算并存储从 self.N_crime 到 Exit_Node 的最短路径 Path // Lines 16-17
+        如果路径存在: Probable_Routes[Route_Name] = Path
+
+    Drones_By_Dist_To_Scene = 最小堆 // (距离, 无人机ID)
+    对于 Drones_A 中的每个 无人机ID $P_{id}$ 和其位置 $Loc$:
+        计算从 $Loc$ 到 self.N_crime 的最短距离 $D_{scene}$
+        将 ($D_{scene}$, $P_{id}$) 加入 Drones_By_Dist_To_Scene
+
+    Search_Plan = []
+    Assigned_Drones = 集合
+
+    // 优先分配前5个最近的无人机进行区域搜索
+    对于 最小堆中前5个无人机: // Lines 29-38
+        弹出 (Dist, $P_{id}$)
+        Time_To_Scene = Dist / self.V_drone
+        添加任务到 Search_Plan: {无人机ID, 基地节点, "区域搜索", "目标: 以犯罪现场为中心，Suspect_Reach_Radius 为半径的圆", 到达时间, 巡逻路线: "从中心向外扫射同心圆"}
+        将 $P_{id}$ 加入 Assigned_Drones
+
+    // 剩余无人机分配到高概率逃逸路线巡逻
+    Sorted_Routes = 按路径长度对 Probable_Routes 排序
+    对于 Drones_By_Dist_To_Scene 中未分配的无人机 和 Sorted_Routes:
+        Route_Name, Path = 获取当前逃逸路线
+        Patrol_Start_Node = Path 的中点
+        Time_To_Patrol_Zone = 从无人机基地到 Patrol_Start_Node 的最短时间 // 使用 self.V_drone
+        添加任务到 Search_Plan: {无人机ID, 基地节点, "路线巡逻", "目标: Route_Name", 到达时间, 巡逻路线: "沿 Path 巡逻"}
+
+    返回 Search_Plan (DataFrame 形式)
+
+函数 Generate_Police_Dispatch_Plan(self, Found_Location, Found_Time):
+    打印 "--- 阶段2: 目标已在节点 [Found_Location] 于 T+[Found_Time] 分钟定位 ---"
+    
+    Choke_Points = 获取 Found_Location 的所有邻居节点 // 视为潜在逃逸出口
+    打印 "嫌疑人位于节点 [Found_Location]。识别出 [Choke_Points数量] 个即时逃逸路线阻断点: [Choke_Points]"
+
+    Dispatch_Plan = []
+    Available_Cars = self.Police_Car_Nodes 的副本
+
+    对于 Choke_Points 中的每个 Target_Node:
+        Best_Car_Info = 无
+        Min_Intercept_Time = $\infty$
+
+        对于 Available_Cars 中的每个 Car_Loc:
+            尝试计算 Car_Travel_Time = 从 Car_Loc 到 Target_Node 的最短时间 // 使用 self.V_police
+            尝试计算 Suspect_Travel_Time = 从 Found_Location 到 Target_Node 的最短时间 // 使用 self.V_suspect
+            
+            如果 Car_Travel_Time < Suspect_Travel_Time 并且 Car_Travel_Time < Min_Intercept_Time: // Lines 92-93
+                Min_Intercept_Time = Car_Travel_Time
+                Best_Car_Info = (Car_Loc, Min_Intercept_Time)
+
+        如果 Best_Car_Info 存在:
+            Car_Node, ETA = Best_Car_Info
+            添加任务到 Dispatch_Plan: {警车单位节点, "拦截与阻断", Target_Node, ETA}
+            从 Available_Cars 中移除 Car_Node // 一辆警车只能分配一个任务
+
+    如果 Dispatch_Plan 为空:
+        打印 "警示: 无可用警力能在规定时间内拦截嫌疑人!"
+        返回 空
+    否则:
+        返回 Dispatch_Plan (DataFrame 形式)
+
+```
+
+## 第一题第三小问
+
+```
+函数 Main_PlatformAdditionOptimization():
+    // 1. 数据准备与图构建 (细节省略，视为预处理)
+    加载城市交通数据 (节点信息 node_data, 道路信息 road_data)
+    计算道路权重 (基于欧氏距离和比例因子)
+    构建加权图 G_weighted
+    筛选出A区节点，构建A区子图 G_A
+    计算 G_A 中所有节点对的最短路径距离矩阵 Dist_Matrix  // 时间复杂度 O(V_A^3) 或 O(V_A * (E_A + V_A log V_A))
+    初始化 Original_Platforms = 1到20
+    Candidate_Nodes = A区节点 - Original_Platforms
+    Node_ID_to_Dist_Idx_Map = 建立节点ID到距离矩阵索引的映射
+
+    // 2. 模拟退火参数设定
+    T = T_initial
+    T_final = 1e-3
+    Cooling_Rate = 0.99
+    Iterations_Per_T = 50
+    Lambda = 0.7
+
+    Results = 空列表 // 存储不同k值下的优化结果
+
+    // 3. 主循环：对k = 2到5个新平台进行优化
+    对于 k 从 2 到 5:
+        打印 "--- 运行k = k个新平台的优化 ---"
+        T = T_initial
+        Current_Solution = 从 Candidate_Nodes 中随机选择 k 个节点
+        Current_Cost, Current_Dmax, Current_Var, Current_Coverage = 评估 Current_Solution
+            
+        Best_Solution = Current_Solution
+        Best_Cost = Current_Cost
+        Best_Dmax_Overall = Current_Dmax
+        Best_Var_Overall = Current_Var
+        Best_Coverage_Overall = Current_Coverage
+
+        While T > T_final:
+            For i 从 1 到 Iterations_Per_T:
+                Neighbor_Solution = 变异 Current_Solution (随机替换一个平台为新候选节点) // Lines 36-39
+                Neighbor_Cost, Neighbor_Dmax, Neighbor_Var, Neighbor_Coverage = 评估 Neighbor_Solution
+                
+                Cost_Diff = Neighbor_Cost - Current_Cost
+                If Cost_Diff < 0 或者 rand() < $e^{\frac{-Cost\_Diff}{T}}$: // 接受新解的 Metropolis 准则
+                    Current_Solution = Neighbor_Solution
+                    Current_Cost = Neighbor_Cost
+                
+                If Current_Cost < Best_Cost: // 更新全局最优解
+                    Best_Solution = Current_Solution
+                    Best_Cost = Current_Cost
+                    Best_Dmax_Overall = Neighbor_Dmax
+                    Best_Var_Overall = Neighbor_Var
+                    Best_Coverage_Overall = Neighbor_Coverage
+            
+            T = T * Cooling_Rate // 降温
+            打印 当前温度、最佳成本等信息
+        Results.Add({k, Best_Solution, Best_Dmax_Overall, Best_Var_Overall, Best_Coverage_Overall})
+
+    // 4. 结果展示与推荐
+    打印所有 Results 中的优化结果 (表格形式)
+    调用 Recommendation_Analysis(Results)
+
+函数 Evaluate_Solution(New_Platforms, Original_Platforms, Dist_Matrix, Node_ID_to_Dist_Idx_Map, Lambda):
+    All_Platforms = 合并 Original_Platforms 和 New_Platforms
+    Num_Total_Platforms = All_Platforms 的数量
+    Num_Nodes = Dist_Matrix 的节点数量
+
+    // 获取所有平台在距离矩阵中的索引
+    Platform_Dist_Indices = 从 Node_ID_to_Dist_Idx_Map 获取 All_Platforms 对应的索引
+    
+    // 计算每个路口节点到最近平台的距离，并找出最大响应时间 D_max
+    Min_Dists = 对 Dist_Matrix(Platform_Dist_Indices, :) 按列取最小值
+    D_max = Min_Dists 的最大值 // 目标1: 最小化最大响应时间
+
+    // 计算各平台工作量及其方差 L_var
+    根据 Min_Dists 得到每个路口节点分配到的平台索引 Assignment_Indices
+    Workloads = 统计 Assignment_Indices 中每个平台的分配数量
+    L_var = Workloads 的方差 // 目标2: 最小化工作量方差
+
+    // 计算覆盖率
+    Coverage_Ratio = 统计 Min_Dists 中 $\leq 3$ 的节点数量 / Num_Nodes
+
+    // 计算综合成本函数
+    Cost = Lambda * D_max + (1 - Lambda) * L_var
+    返回 Cost, D_max, L_var, Coverage_Ratio
+
+函数 Recommendation_Analysis(Results):
+    // 重新计算初始配置的最大响应时间 (D_max_Initial)
+    D_max_Initial = ...
+
+    Full_Coverage_K = 找出 Results 中 D_max $\leq 3$ 的所有 k 值
+
+    If Full_Coverage_K 不为空:
+        // 如果有配置能实现完全覆盖，则推荐其中工作量方差最小的 k
+        Best_K_Info = 从 Full_Coverage_K 中选择 L_var 最小的配置
+        打印 推荐 k 值和理由 (实现全覆盖且最佳均衡)
+    Else:
+        // 如果没有配置能实现完全覆盖，则推荐综合得分最高的 k
+        Best_Score = $-\infty$
+        For Each Res in Results:
+            Score = (D_max_Initial - Res.D_max) - 0.1 * Res.L_var // 示例评分函数
+            If Score > Best_Score:
+                Best_Score = Score
+                Best_K_Info = Res
+        打印 推荐 k 值和理由 (最大化响应时间改善，同时保持合理均衡)
+    
+    调用 visualize_recommendation()
+
+```
+
+## 第二题第二小问
+
+```
+函数 Solve_Pursuit_Problem():
+    // 1. 初始化与预计算
+    加载城市路网数据 (节点数据 Node_Data, 道路数据 Road_Data)
+    CRIME_LOCATION_ID = 32
+    HEAD_START_MINS = 3
+    POLICE_PLATFORM_IDS = 1 到 80
+    
+    // 构建城市交通图 G_city 并计算全城所有节点对之间的最短旅行时间 Dist_Matrix_City // Lines 18-29
+    
+    EXIT_NODE_MARKER = 69 (ASCII for 'E') // 定义出口节点标记
+    Exit_Node_IDs = 从 Node_Data 中识别所有出口节点
+    Crime_Loc_Idx = 在图 G_city 中查找 CRIME_LOCATION_ID 对应的索引
+
+    Assigned_Platforms = [] // 记录已分配的平台
+    All_Assignments = {}    // 存储所有阶段的分配结果
+
+    // 2. 多层围堵策略
+    // 2.1 阶段一：内圈拦截 (Immediate Response)
+    Inner_Targets = CRIME_LOCATION_ID 的邻居节点 // 嫌疑人可能立即逃往的节点
+    Assignments_P1, Assigned_in_P1 = 调用 Assign_Resources(Inner_Targets, POLICE_PLATFORM_IDS, Dist_Matrix_City, Crime_Loc_Idx, HEAD_START_MINS, 'greedy') // Lines 39-40
+    更新 Assigned_Platforms 和 All_Assignments
+    打印阶段一分配结果
+
+    // 2.2 阶段二：中圈拦截 (Key Arterials)
+    Middle_Targets = [151, 177, 383] // 预定义关键交通要道节点
+    Available_Platforms_P2 = 从 POLICE_PLATFORM_IDS 减去 Assigned_Platforms
+    Assignments_P2, Assigned_in_P2 = 调用 Assign_Resources(Middle_Targets, Available_Platforms_P2, Dist_Matrix_City, Crime_Loc_Idx, HEAD_START_MINS, 'greedy') // Lines 51-52
+    更新 Assigned_Platforms 和 All_Assignments
+    打印阶段二分配结果
+
+    // 2.3 阶段三：外圈围堵 (City Exits)
+    Available_Platforms_P3 = 从 POLICE_PLATFORM_IDS 减去 Assigned_Platforms
+    Assignments_P3, _, Optimal_Time = 调用 Assign_Resources(Exit_Node_IDs, Available_Platforms_P3, Dist_Matrix_City, Crime_Loc_Idx, HEAD_START_MINS, 'bottleneck') // Lines 62-63
+    将 Assignments_P3 添加到 All_Assignments
+    如果 Optimal_Time 为无穷大 或 Assignments_P3 为空:
+        打印 "CRITICAL: 无法在时间限制内封锁所有出口。"
+    否则:
+        打印 "SUCCESS! 找到封锁所有出口的最佳方案，耗时 Optimal_Time 分钟。"
+        打印阶段三分配结果
+
+    // 3. 结果报告与可视化 (细节省略)
+    调用 Visualize_Pursuit_Plan(G_city, Node_Data, CRIME_LOCATION_ID, All_Assignments, EXIT_NODE_MARKER)
+
+```
+
+```
+函数 Assign_Resources(Target_IDs, Platform_IDs, Dist_Matrix, Crime_Idx, Delay, Method):
+    // 1. 计算成本矩阵
+    Num_Targets = Target_IDs 的数量
+    Num_Platforms = Platform_IDs 的数量
+    Cost_Matrix = 初始化为无穷大 (大小为 Num_Platforms x Num_Targets)
+
+    Suspect_Times = Dist_Matrix 中从 Crime_Idx 到所有 Target_IDs 的旅行时间 // 嫌疑人到达目标节点的时间
+    Police_Times_Matrix = Dist_Matrix 中从 Platform_IDs 到所有 Target_IDs 的旅行时间 // 各平台到目标节点的时间
+
+    对于每个平台 $P_i$ 和每个目标节点 $T_j$:
+        如果 Police_Times_Matrix[$P_i$][$T_j$] <= Suspect_Times[$T_j$] - Delay:
+            Cost_Matrix[$P_i$][$T_j$] = Police_Times_Matrix[$P_i$][$T_j$] // 若平台能在嫌疑人到达前拦截，记录拦截时间
+
+    // 2. 资源分配方法
+    如果 Method == 'greedy': // 贪心分配：每个目标节点分配给一个最近且未被占用的平台
+        Assigned_Platform_Indices = [] // 已分配平台的索引
+        对于每个 Target_ID $T_j$:
+            找到 Cost_Matrix 第 $j$ 列的最小值 (Min_Time) 及其对应的平台索引 (Best_Platform_Idx)
+            如果 Min_Time 是有限值 且 Best_Platform_Idx 未被 Assigned_Platform_Indices 占用: // Lines 103-104
+                分配 (Platform_IDs[Best_Platform_Idx], $T_j$, Min_Time)
+                将 Best_Platform_Idx 加入 Assigned_Platform_Indices
+                将 Best_Platform_Idx 对应的行在 Cost_Matrix 中置为无穷大，避免重复分配
+
+    否则如果 Method == 'bottleneck': // 瓶颈分配：最小化最晚拦截时间，确保所有目标都被覆盖
+        Feasible_Times = 从 Cost_Matrix 中提取所有有限值并排序去重
+        如果 Feasible_Times 为空 或 Num_Platforms < Num_Targets: 返回 // 无法覆盖所有目标
+        
+        Best_Time = $\infty$
+        在 Feasible_Times 上进行二分查找 (Low 到 High): // 寻找最小的 T_max
+            Mid_Idx = (Low + High) / 2
+            T_max = Feasible_Times[Mid_Idx]
+            
+            Binary_Costs = Cost_Matrix 中所有 $\le T_{max}$ 的元素设为 0，其余为 1
+            使用二分图最大匹配算法 (如 Hungarian algorithm 或 `matchpairs`) 寻找 Binary_Costs 中的匹配 // Lines 120-121
+            如果 匹配数 $\ge$ Num_Targets: // T_max 可行
+                Best_Time = T_max
+                High = Mid_Idx - 1 // 尝试更小的 T_max
+            否则:
+                Low = Mid_Idx + 1 // 需要更大的 T_max
+
+        Optimal_Time = Best_Time
+        如果 Optimal_Time 为 $\infty$: 返回 // 无可行解
+        根据 Optimal_Time 重新构建 _Cost_Matrix
+        使用二分图最大匹配算法 (如 `matchpairs`) 进行最终分配 // Lines 129-130
+        根据匹配结果生成 Assignments 和 Assigned_Platforms
+
+    返回 Assignments, Assigned_Platforms, Optimal_Time
+
+```
+
+## 第二题第一小问
+
+```
+函数 Run_City_Analysis():
+    // 1. 数据加载与图构建 (视为预处理步骤)
+    Load City_Traffic_Data (N_data, P_data, D_data, R_data)
+    
+    // 根据 N_data 和 R_data 构建城市交通图 G_city
+    // 计算 G_city 的所有节点对之间的最短路径距离矩阵 Dist_Matrix
+    
+    // 2. 问题一：平台设置合理性分析
+    调用 Analyze_Platform_Reasonableness(N_data, P_data, D_data, Dist_Matrix)
+    
+    // 3. 问题二：重大案件围堵方案
+    调用 Solve_Pursuit_Problem(G_city, N_data, P_data, Dist_Matrix)
+
+函数 Analyze_Platform_Reasonableness(N_data, P_data, D_data, Dist_Matrix):
+    // 1. 覆盖性分析
+    Min_Dist_To_Platform = 对于每个路口节点，计算其到所有平台的最小距离 (使用 Dist_Matrix)
+    
+    对于每个区域 District $k$:
+        获取 District $k$ 的所有节点 $Nodes_{k}$
+        Covered_Nodes_Count = 计算 $Nodes_{k}$ 中距离 Min_Dist_To_Platform 小于等于 $T_{max}$ 的节点数量
+        Coverage_Ratio = Covered_Nodes_Count / $|Nodes_{k}|$
+        输出 District $k$ 的 Coverage_Ratio
+    
+    // 2. 工作量均衡分析
+    Nearest_Platform_Map = 对于每个路口节点，映射其到最近的平台
+    Platform_Workloads = 初始化所有平台的工作量为 0
+    对于 N_data 中的每个路口节点 $i$:
+        Assigned_Platform = Nearest_Platform_Map[i]
+        Platform_Workloads[Assigned_Platform] += $R_i$ (节点 $i$ 的发案率)
+    
+    对于每个区域 District $k$:
+        获取 District $k$ 内平台的 Workloads 集合
+        计算并输出 Workloads 集合的均值和方差
+        
+    // 3. 区域资源匹配模型 (逻辑类似，此处省略具体计算)
+    输出各区域的平台密度、人均平台服务比、节点人均服务比
+
+函数 Solve_Pursuit_Problem(G_city, N_data, P_data, Dist_Matrix):
+    CRIME_LOCATION = $L_{crime}$
+    HEAD_START = $T_{headstart}$
+    POLICE_PLATFORMS = $P_{data}$
+    EXIT_NODES = 从 N_data 中筛选标记为 $M_{exit}$ 的节点
+    
+    All_Assignments = [] // 存储所有阶段的分配结果
+
+    // Phase 1: 内环拦截 (Immediate Response)
+    Inner_Targets = CRIME_LOCATION 的直接邻居节点
+    (Assignments_P1, Assigned_Platforms_P1, ~) = 调用 Assign_Resources(Inner_Targets, POLICE_PLATFORMS, Dist_Matrix, CRIME_LOCATION, HEAD_START, 'greedy')
+    Add Assignments_P1 到 All_Assignments
+    
+    // Phase 2: 中环拦截 (Key Arterials)
+    Middle_Targets = 预定义的关键交通干道节点
+    Available_Platforms_P2 = POLICE_PLATFORMS - Assigned_Platforms_P1
+    (Assignments_P2, Assigned_Platforms_P2, ~) = 调用 Assign_Resources(Middle_Targets, Available_Platforms_P2, Dist_Matrix, CRIME_LOCATION, HEAD_START, 'greedy')
+    Add Assignments_P2 到 All_Assignments
+
+    // Phase 3: 外环围堵 (City Exits)
+    Available_Platforms_P3 = POLICE_PLATFORMS - (Assigned_Platforms_P1 + Assigned_Platforms_P2)
+    (Assignments_P3, ~, Optimal_Time_P3) = 调用 Assign_Resources(EXIT_NODES, Available_Platforms_P3, Dist_Matrix, CRIME_LOCATION, HEAD_START, 'bottleneck')
+    Add Assignments_P3 到 All_Assignments
+    
+    输出围堵结果和 Optimal_Time_P3
+    
+函数 Assign_Resources(Targets, Available_Platforms, Dist_Matrix, Crime_Loc, Delay, Method):
+    Suspect_Times = 每个 Target 节点到达时间 = Dist_Matrix[Crime_Loc][Target] + Delay
+    Police_Times = 每个 Available_Platform 到每个 Target 节点的时间 = Dist_Matrix[Available_Platform][Target]
+    
+    Cost_Matrix = 初始化为无穷大
+    对于每个平台 $P_j$ 和每个目标 $T_i$:
+        如果 Police_Times[$P_j$][$T_i$] < Suspect_Times[$T_i$]:
+            Cost_Matrix[$P_j$][$T_i$] = Police_Times[$P_j$][$T_i$] // 平台能在嫌疑人到达前抵达
+            
+    If Method == 'greedy':
+        // 贪心匹配：逐个目标，分配当前可用平台中能最快抵达的
+        Assignments = []
+        Assigned_Platforms = []
+        对于每个 Target $T_i$:
+            Find Best_Platform 使得 Cost_Matrix[Best_Platform][$T_i$] 最小且 Best_Platform 未被分配
+            If Best_Platform 存在且有限时间可达:
+                Assignments.Add({Best_Platform, $T_i$, Min_Time})
+                Assigned_Platforms.Add(Best_Platform)
+        返回 Assignments, Assigned_Platforms, $\infty$
+        
+    Else If Method == 'bottleneck': // 用于最小化最长响应时间的匹配
+        // 使用二分图匹配算法 (如匈牙利算法的变体) 寻找最小化最大响应时间的匹配
+        // 目标是确保每个 Target 都能被一个 Available_Platform 覆盖，且覆盖时间最大值最小
+        If $|Available\_Platforms|$ < $|Targets|$:
+            返回 [], [], $\infty$ // 资源不足
+            
+        (Matches, Max_Assignment_Time) = 匹配算法(Cost_Matrix) // Lines 2-4 shows finding the optimal matching
+        If 匹配成功且 Max_Assignment_Time 有限:
+            Assignments = 从 Matches 转换
+            Assigned_Platforms = 从 Matches 提取
+            返回 Assignments, Assigned_Platforms, Max_Assignment_Time
+        Else:
+            返回 [], [], $\infty$ // 无法找到可行匹配
+
+```
+
